@@ -1,0 +1,3 @@
+ungive/mediaremote-adapter commit 9e9dcbe4f05e322a35e818c256b3e960c3a74f28 (2026-11-27), BSD 3-Clause.
+Built locally with cmake (universal x86_64+arm64, ad-hoc signed framework). Rebuild: ./build.sh
+Runtime: /usr/bin/perl mediaremote-adapter.pl <abs path>/MediaRemoteAdapter.framework stream --no-artwork

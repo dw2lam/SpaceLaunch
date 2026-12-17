@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "SpaceLaunch Bridge",
+  "short_name": "SpaceLaunch",
+  "version": "1.0.0",
+  "description": "Lets the SpaceLaunch Mac app read and control Chrome tabs: page text, clicks, typing, smooth scrolling and video play/pause.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqtsE2hXq/a9grhQKiE7jG06m/Ygw8oA6cAXswsDf3OGCR1b5BdK5qivNER6mOi2Zmt16WfKktQvsUP31eaYq/94DlnW/hUorYlg/7VlGTkj6swmz+0WZS8rTJCoE6pLDZT0rMY7VwLw0FFuaqMLz//sq+CMRdND7YCr81U6oPZQzgRQhs4sRzkPDQiJkZQT8joUoutFfk5XTB6n3w3eF1HNuH4Zx2+JosXm/JvVjL64g06NLGPFotkFz+ITRuvKPwJ/iNsLz+nfg/kuaY/4SCumnylvl0xEBiuoRJ2cyDi769Fi78sb5W/j/688hk+y25YO9ViHWxUCSvvy6viqqkQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["nativeMessaging", "tabs", "scripting", "debugger", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "SpaceLaunch Bridge" }
+}

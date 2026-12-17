@@ -1,0 +1,3 @@
+# Private signing key for the extension id: never ship it inside extension/.
+keys/extension-key.pem
+host/build/
