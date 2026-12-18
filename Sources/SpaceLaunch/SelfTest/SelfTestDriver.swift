@@ -383,7 +383,8 @@ enum SelfTestDriver {
         var (o, e) = await run(driver, "left_click", ["coordinate": shot(rig.button)])
         check("click a button: effect reported", o?.text?.contains("Effect:") == true && !(o?.text?.contains("nothing changed") ?? true) && rig.clicks == 1,
               o?.text ?? e ?? "")
-        check("click in a window sets the intended app (A1)", Focus.intendedPID == me)
+        check("click in a window sets the intended app (A1)", Focus.intendedPID == me,
+              "owner at the button: \(String(describing: ComputerDriver.windowOwner(at: rig.global(rig.button, nil)))), me \(me), intended \(String(describing: Focus.intendedPID))")
         (o, e) = await run(driver, "left_click", ["coordinate": shot(rig.blank)])
         check("click on blank area: nothing changed", o?.text?.contains("nothing changed") == true, o?.text ?? e ?? "")
         let ct0 = Mono.now

@@ -86,6 +86,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 case "brain": r = await SelfTestBrain.run(args)
                 case "browser": r = await SelfTestBrowser.run(args)
                 case "memory": r = await SelfTestMemory.run(args)
+                case "hotkey": r = await SelfTestHotkey.run(args)
                 default: r = "unknown area \(area)"
                 }
                 self.writeOutput(r)
@@ -134,6 +135,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.global(qos: .utility).async { AppCatalog.shared.refresh() }
         panel = CommandPanel()
+        AvatarGuide.visitHandler = { [weak self] p in self?.panel.visit(quartz: p) }
+        AvatarGuide.homeHandler = { [weak self] in self?.panel.returnHome() }
         wirePanel()
         if ProcessInfo.processInfo.environment["SPACELAUNCH_CAPTION_TEST"] == "1" {
             panel.show(focus: false)
@@ -165,6 +168,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         if Settings.shared.onboarded {
             checkPermissions(prompt: false)
             startVoiceIfEnabled()
+            // Onboarded before the shortcut step existed: offer it once.
+            if !Settings.shared.shortcutStepSeen && AXIsProcessTrusted() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.showOnboarding(at: .shortcut) }
+            }
         } else {
             showOnboarding()
         }
@@ -174,8 +181,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private let onboarding = OnboardingController()
 
-    private func showOnboarding() {
-        onboarding.show { [weak self] in
+    private func showOnboarding(at step: OnboardingModel.Step? = nil) {
+        onboarding.hotkeyTap = spaceReturn
+        onboarding.show(at: step) { [weak self] in
             guard let self else { return }
             self.checkPermissions(prompt: false)
             self.startVoiceIfEnabled()
@@ -215,7 +223,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             // Look-ups (search, weather…) run alongside the on-screen task.
             if loop.startParallelIfBackground(text, onDone: { [weak self] o in
-                Task { @MainActor in self?.panel.model.add(user: false, o.reply) }
+                Task { @MainActor in
+                    self?.panel.model.add(user: false, o.reply)
+                    self?.speakReply(o.reply)
+                }
             }) {
                 panel.model.add(user: true, text)
                 return
@@ -246,6 +257,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func finished(_ o: AgentLoop.Outcome) {
+        // The avatar flies back home a moment after the last press (or once it stops pointing),
+        // carrying the reply with it.
+        scheduleAvatarHome(after: 0.6)
         panel.model.running = false
         panel.model.paused = false
         panel.model.add(user: false, o.reply)
@@ -264,10 +278,26 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         if let undo = UndoLog.shared.captionLine() { panel.model.reply = o.reply + "\n" + undo }
+        if !o.stopped { speakReply(o.reply) }
         let failed = o.reply.hasPrefix("API error") || o.reply.hasPrefix("I couldn't") || o.reply.hasPrefix("Claude declined")
         if failed { panel.model.failPulse += 1 } else if !o.stopped { panel.model.donePulse += 1 }
         panel.show(focus: false)
 
+    }
+
+    private func scheduleAvatarHome(after delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.panel.model.running, self.panel.isVisiting else { return }
+            if Overlay.shared.isPointing { self.scheduleAvatarHome(after: 0.5); return }
+            self.panel.returnHome()
+        }
+    }
+
+    /// Says a reply aloud (Apple's on-device voice) unless speaking is off or SpaceLaunch is asleep.
+    private func speakReply(_ text: String) {
+        guard Settings.shared.speakReplies, !panel.model.off else { return }
+        speaker.enabled = true
+        speaker.say(text)
     }
 
     private func guardChanged(_ s: Guards.State) {
@@ -320,11 +350,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         menu.addItem(item("Show Panel (\(Settings.shared.hotkey))", #selector(menuShowPanel)))
         menu.addItem(item("Stop Task", #selector(menuStop)))
-        menu.addItem(item(panel.model.off ? "Turn On  (Space + \\)" : "Turn Off  (Space + \\)", #selector(menuToggleOn)))
+        menu.addItem(item(panel.model.off ? "Turn On  (\(Settings.shared.toggleHotkey.display))" : "Turn Off  (\(Settings.shared.toggleHotkey.display))", #selector(menuToggleOn)))
         menu.addItem(item("New Conversation", #selector(menuNewConversation)))
         menu.addItem(.separator())
         menu.addItem(item("Always Listening", #selector(menuToggleVoice), state: Settings.shared.voiceEnabled))
         menu.addItem(item("Stay Awake (No Wake Phrase)", #selector(menuToggleAwake), state: Settings.shared.alwaysAwake))
+        menu.addItem(item("Speak Replies", #selector(menuToggleSpeak), state: Settings.shared.speakReplies))
         menu.addItem(item("Auto-Escalate When Stuck", #selector(menuToggleEscalate), state: Settings.shared.autoEscalate))
         let tierMenu = NSMenu()
         for t in Tier.allCases {
@@ -352,6 +383,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(item("Allow AppleScript for All Apps…", #selector(menuAllowAutomation)))
         menu.addItem(item("Sign in with Claude…", #selector(menuSignIn)))
         menu.addItem(item("Set API Key…", #selector(menuAPIKey)))
+        menu.addItem(item("Change On/Off Shortcut…", #selector(menuShortcut)))
         menu.addItem(item("Setup…", #selector(menuSetup)))
         menu.addItem(item("Open Action Log", #selector(menuLog)))
         menu.addItem(.separator())
@@ -435,6 +467,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         if alert.runModal() == .alertFirstButtonReturn { Keychain.setAPIKey(field.stringValue) }
     }
     @objc private func menuSetup() { showOnboarding() }
+    @objc private func menuShortcut() { showOnboarding(at: .shortcut) }
     @objc private func menuLog() { NSWorkspace.shared.open(LaunchLog.shared.logURL) }
     @objc private func menuQuit() { NSApp.terminate(nil) }
     @objc private func setActionSpeed(_ sender: NSMenuItem) {
@@ -475,8 +508,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     // MARK: voice
 
     private func startVoiceIfEnabled() {
-        // Replies are never spoken aloud; they show as text under the orb.
-        speaker.enabled = false
+        // Replies show under the orb and are also spoken with Apple's on-device voice (menu toggle).
+        speaker.enabled = Settings.shared.speakReplies
         guard Settings.shared.voiceEnabled,
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         if listener == nil {
@@ -538,15 +571,29 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var powerNoteWork: DispatchWorkItem?
+
+    /// The little note under the avatar when it's switched on or off.
+    static func powerNote(on: Bool) -> String {
+        on ? "Hi! I'm listening" : "Sleeping\n\(Settings.shared.toggleHotkey.display) to wake"
+    }
+
     private func setOn(_ on: Bool) {
         LaunchLog.shared.event("power", ["on": on])
-        if !on { AutoScroller.shared.stop("turned off") }
+        // The avatar jumps (happy on, sleepy off) with a short note under it.
+        panel.model.powerOn = on
+        panel.model.powerPulse += 1
+        panel.model.powerNote = Self.powerNote(on: on)
+        powerNoteWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.panel.model.powerNote = nil }
+        powerNoteWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+        if !on { AutoScroller.shared.stop("turned off"); speaker.stopSpeaking(); panel.returnHome() }
         if on {
             panel.model.off = false
             panel.show(focus: false)
             startVoiceIfEnabled()
             listener?.openConversation()
-            panel.model.donePulse += 1
         } else {
             if loop.isRunning { Guards.shared.requestStop() }
             listener?.closeConversation()

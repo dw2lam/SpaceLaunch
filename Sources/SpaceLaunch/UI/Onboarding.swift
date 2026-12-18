@@ -8,7 +8,7 @@ import SwiftUI
 /// grant, and moves on by itself.
 @MainActor
 final class OnboardingModel: ObservableObject {
-    enum Step: Int, CaseIterable { case welcome, accessibility, screen, voice, signIn, done }
+    enum Step: Int, CaseIterable { case welcome, accessibility, screen, voice, signIn, shortcut, done }
     enum SignIn: Equatable { case unknown, checking, ok, failed(String) }
 
     @Published var step: Step = .welcome
@@ -22,6 +22,13 @@ final class OnboardingModel: ObservableObject {
     /// The user has opened Screen Recording settings (so show the "Reopen" hint).
     @Published var openedScreenSettings = false
 
+    // Shortcut step: the on/off shortcut, its live key state, recording and the quick test.
+    @Published var hotkey: ToggleHotkey = Settings.shared.toggleHotkey
+    @Published var keyState = HotkeyKeyState()
+    @Published var recording = false
+    @Published var testPresses = 0
+    @Published var tapReady = false
+
     var onFinish: () -> Void = {}
 }
 
@@ -31,10 +38,12 @@ final class OnboardingController {
     private var window: NSWindow?
     private var timer: Timer?
     private let client = ClaudeClient()
+    /// The app's shortcut watcher (set by the app delegate): recording, live keys, the test.
+    var hotkeyTap: SpaceReturnHotkey?
 
     var isShowing: Bool { window?.isVisible == true }
 
-    func show(onFinish: @escaping () -> Void) {
+    func show(at start: OnboardingModel.Step? = nil, onFinish: @escaping () -> Void) {
         model.onFinish = { [weak self] in
             Settings.shared.onboarded = true
             Settings.shared.save()
@@ -42,7 +51,8 @@ final class OnboardingController {
             onFinish()
         }
         refresh()
-        model.step = Settings.shared.welcomeSeen ? firstUnmetStep() : .welcome
+        model.step = start ?? (Settings.shared.welcomeSeen ? firstUnmetStep() : .welcome)
+        stepChanged()
 
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 540),
@@ -56,6 +66,14 @@ final class OnboardingController {
             w.level = .floating
             w.contentView = NSHostingView(rootView: OnboardingView(model: model, actions: self))
             window = w
+            // Closed with the window's close button: give the shortcut back to the app.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.timer?.invalidate()
+                    self?.timer = nil
+                    self?.detachHotkey()
+                }
+            }
         }
         // Sit on the left of the screen, leaving room for System Settings on the right.
         if let screen = NSScreen.main, let w = window {
@@ -75,7 +93,62 @@ final class OnboardingController {
     func close() {
         timer?.invalidate()
         timer = nil
+        detachHotkey()
         window?.orderOut(nil)
+    }
+
+    // MARK: shortcut step
+
+    /// Hooks the live keycaps and the test up to the shortcut watcher while that step shows.
+    private func stepChanged() {
+        if model.step == .shortcut { attachHotkey() } else { detachHotkey() }
+    }
+
+    private func attachHotkey() {
+        if !Settings.shared.shortcutStepSeen { Settings.shared.shortcutStepSeen = true; Settings.shared.save() }
+        model.hotkey = Settings.shared.toggleHotkey
+        model.testPresses = 0
+        guard let tap = hotkeyTap, tap.isInstalled else { model.tapReady = false; return }
+        model.tapReady = true
+        tap.onKeys = { [weak self] k in self?.model.keyState = k }
+        tap.testHandler = { [weak self] in
+            guard let self, !self.model.recording else { return }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.6)) { self.model.testPresses += 1 }
+        }
+    }
+
+    private func detachHotkey() {
+        hotkeyTap?.cancelRecording()
+        hotkeyTap?.onKeys = nil
+        hotkeyTap?.testHandler = nil
+        model.recording = false
+    }
+
+    func recordShortcut() {
+        guard let tap = hotkeyTap, tap.isInstalled else { return }
+        model.recording = true
+        tap.record { [weak self] hk in
+            guard let self else { return }
+            self.model.recording = false
+            guard let hk else { return }
+            Settings.shared.toggleHotkey = hk
+            Settings.shared.save()
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                self.model.hotkey = hk
+                self.model.testPresses = 0
+            }
+            LaunchLog.shared.event("hotkey.set", ["hotkey": hk.display])
+        }
+    }
+
+    func cancelRecording() { hotkeyTap?.cancelRecording() }
+
+    func resetShortcut() {
+        hotkeyTap?.cancelRecording()
+        hotkeyTap?.hotkey = .default
+        Settings.shared.toggleHotkey = .default
+        Settings.shared.save()
+        withAnimation { model.hotkey = .default; model.testPresses = 0 }
     }
 
     // MARK: state
@@ -98,6 +171,8 @@ final class OnboardingController {
 
     private func tick() {
         refresh()
+        // Accessibility arrived after the shortcut step opened: hook the watcher up now.
+        if model.step == .shortcut && !model.tapReady && hotkeyTap?.isInstalled == true { stepChanged() }
         let satisfied: Bool
         switch model.step {
         case .accessibility: satisfied = model.axOK
@@ -134,6 +209,7 @@ final class OnboardingController {
         }
         withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { model.step = order[min(i, order.count - 1)] }
         if model.step == .signIn { checkSignIn() }
+        stepChanged()
     }
 
     func openSettings(for step: OnboardingModel.Step) {
@@ -295,6 +371,7 @@ private struct OnboardingView: View {
         case .screen: return "Let it see your screen"
         case .voice: return "Talk to it"
         case .signIn: return "Connect to Claude"
+        case .shortcut: return "Your on/off shortcut"
         case .done: return "You're all set"
         }
     }
@@ -311,8 +388,15 @@ private struct OnboardingView: View {
             return "It listens on your Mac for “\(Settings.shared.wakeDisplay)”. Speech is turned into text on-device."
         case .signIn:
             return "Sign in with your Claude account in the browser. No API key needed."
+        case .shortcut:
+            if model.recording {
+                return "Press your new shortcut now: hold Space and tap a key, or use ⌘, ⌃ or ⌥ with a key. Esc cancels."
+            }
+            return model.hotkey.holdSpace
+                ? "Hold Space, then tap \(model.hotkey.keyLabel) to switch SpaceLaunch on or off from anywhere. Normal typing isn't affected. Try it now."
+                : "Press \(model.hotkey.display) to switch SpaceLaunch on or off from anywhere. Try it now."
         case .done:
-            return "Say “\(Settings.shared.wakeDisplay)” once, then just keep talking: it listens for follow-ups. Hold Space and press Return to switch it on or off."
+            return "Just talk: it listens while it's on and keeps up with follow-ups. Press \(model.hotkey.display) to switch it on or off."
         }
     }
 
@@ -386,9 +470,81 @@ private struct OnboardingView: View {
                 }
             }
 
+        case .shortcut:
+            ShortcutStep(model: model, actions: actions)
+
         case .done:
             PrimaryButton("Start using SpaceLaunch") { model.onFinish() }
         }
+    }
+}
+
+/// Bind the on/off shortcut: big keycaps that light up as you press them, a recorder, and a
+/// quick test (pressing the shortcut here only checks it, it doesn't switch SpaceLaunch off).
+private struct ShortcutStep: View {
+    @ObservedObject var model: OnboardingModel
+    let actions: OnboardingController
+
+    private var tested: Bool { model.testPresses > 0 }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                if model.recording {
+                    HStack(spacing: 10) {
+                        Keycap(label: model.keyState.space ? "Space" : "…", pressed: model.keyState.space)
+                        Text("+").font(.system(size: 18, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+                        Keycap(label: "?", pressed: false)
+                    }
+                    .transition(.opacity)
+                } else {
+                    KeycapRow(labels: model.hotkey.keyLabels, pressed: model.hotkey.pressed(model.keyState))
+                        .transition(.opacity)
+                }
+            }
+            .frame(height: 70)
+
+            Group {
+                if !model.tapReady {
+                    Text("Switch on Accessibility first; the shortcut needs it.")
+                        .foregroundStyle(coral)
+                } else if model.recording {
+                    HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Listening for your shortcut…") }
+                        .foregroundStyle(.secondary)
+                } else if tested {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text(model.testPresses == 1 ? "It works!" : "It works! (\(model.testPresses) presses)")
+                    }
+                    .transition(.scale.combined(with: .opacity))
+                } else {
+                    Text("Press it now to test it").foregroundStyle(.secondary)
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .frame(height: 18)
+
+            if tested && !model.recording {
+                PrimaryButton("Continue") { actions.next() }
+            }
+            HStack(spacing: 10) {
+                if model.recording {
+                    SecondaryButton("Cancel") { actions.cancelRecording() }
+                } else {
+                    SecondaryButton("Change shortcut") { actions.recordShortcut() }
+                    if model.hotkey != .default {
+                        SecondaryButton("Use Space + \\") { actions.resetShortcut() }
+                    }
+                }
+            }
+            .disabled(!model.tapReady)
+            if !tested && !model.recording {
+                Button("Skip the test") { actions.next() }
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.recording)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: tested)
     }
 }
 
@@ -508,5 +664,24 @@ private struct AppIconImage: View {
         } else {
             AppIconView()
         }
+    }
+}
+
+// MARK: - Previews for the self-test (rendered off screen, never shown)
+
+extension OnboardingController {
+    @MainActor
+    static func previewImage(step: OnboardingModel.Step, hotkey: ToggleHotkey, keys: HotkeyKeyState = HotkeyKeyState(),
+                             presses: Int = 0, recording: Bool = false) -> CGImage? {
+        let c = OnboardingController()
+        c.model.step = step
+        c.model.hotkey = hotkey
+        c.model.keyState = keys
+        c.model.testPresses = presses
+        c.model.recording = recording
+        c.model.tapReady = true
+        let r = ImageRenderer(content: OnboardingView(model: c.model, actions: c))
+        r.scale = 2
+        return r.cgImage
     }
 }

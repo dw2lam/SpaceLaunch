@@ -41,6 +41,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+VERSION="$(tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.0.0)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}" "$APP/Contents/Info.plist"
 
 IDENTITY="${PILOT_SIGN_IDENTITY:-$(security find-identity -p codesigning -v | grep -m1 'Apple Development' | sed -E 's/.*"(.*)"/\1/')}"
 # Now Playing helper (mediaremote-adapter, BSD-3-Clause).

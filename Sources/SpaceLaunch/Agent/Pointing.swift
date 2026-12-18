@@ -141,10 +141,12 @@ final class PointTagStream {
 enum Pointing {
     /// (global Quartz point, label, display id, seconds to hold).
     static var pointHandler: (CGPoint, String, CGDirectDisplayID?, TimeInterval) -> Void = { p, label, display, hold in
+        AvatarGuide.visit(p)
         Overlay.shared.point(at: p, label: label.isEmpty ? nil : label, display: display, hold: hold)
     }
     /// (global Quartz rect, label, seconds to hold).
     static var circleHandler: (CGRect, String, TimeInterval) -> Void = { r, label, hold in
+        AvatarGuide.visit(CGPoint(x: r.minX, y: r.minY))
         Overlay.shared.circle(rect: r, label: label.isEmpty ? nil : label, hold: hold)
     }
     /// Removes whatever is being pointed at.

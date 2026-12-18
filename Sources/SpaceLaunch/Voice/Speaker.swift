@@ -41,7 +41,7 @@ final class Speaker {
             if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
             let u = AVSpeechUtterance(string: line)
             u.voice = self.voice
-            u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
+            u.rate = AVSpeechUtteranceDefaultSpeechRate
             u.prefersAssistiveTechnologySettings = false
             self.setSpeaking(true)
             synth.speak(u)
@@ -95,7 +95,8 @@ final class Speaker {
         return head
     }
 
-    /// Highest-quality non-novelty voice for the user's language (premium > enhanced > default).
+    /// The most natural on-device voice for the user's language: Apple's Siri neural voices first,
+    /// then premium > enhanced > default. Never a novelty voice. Nothing goes over the network.
     static func bestVoice() -> AVSpeechSynthesisVoice? {
         let lang = AVSpeechSynthesisVoice.currentLanguageCode()
         let prefix = String(lang.prefix(2))
@@ -104,6 +105,8 @@ final class Speaker {
         }
         func rank(_ v: AVSpeechSynthesisVoice) -> Int {
             var r = v.quality.rawValue * 10
+            if v.identifier.contains(".siri.") { r += 25 }
+            if v.identifier.hasSuffix(".Nora") { r += 1 }   // a warm, clear default among the Siri voices
             if v.language == lang { r += 5 }
             return r
         }

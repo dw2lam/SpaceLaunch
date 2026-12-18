@@ -173,7 +173,7 @@ final class AXTools: ToolProvider {
             let contextMenu = input.bool("context_menu") ?? false
             try Guards.shared.checkBeforeInput()
             let center = try await onAX { try self.center(of: id) }
-            if let center { await Overlay.shared.animateGhost(to: center) }
+            if let center { await showTarget(id, at: center) }
             try Guards.shared.checkBeforeInput()
             let own = await isOwn(id)
             switch try await onAX(main: own, { try self.press(id, contextMenu: contextMenu) }) {
@@ -231,6 +231,19 @@ final class AXTools: ToolProvider {
     }
 
     /// True if the id belongs to SpaceLaunch's own process.
+    /// Shows where an AX press lands. In the frontmost app the real cursor glides there (one
+    /// cursor on screen); in a background app the user's cursor is left alone and the ghost shows it.
+    private func showTarget(_ id: String, at center: CGPoint) async {
+        AvatarGuide.visit(center)
+        let pid = (try? await onAX { self.registry.entries[id]?.pid }) ?? nil
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if let driver, let pid, pid == front, pid != getpid() {
+            try? await driver.glide(to: center)
+        } else {
+            await Overlay.shared.animateGhost(to: center)
+        }
+    }
+
     private func isOwn(_ id: String) async -> Bool {
         (try? await onAX { self.registry.entries[id]?.pid == getpid() }) ?? false
     }

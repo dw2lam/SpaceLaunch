@@ -31,7 +31,8 @@ final class Settings: Codable {
     /// Wake phrase, lowercase, matched loosely ("hey spacelaunch").
     var wakePhrase = "hey spacelaunch"
     var voiceEnabled = true
-    var speakReplies = false
+    /// Speak replies aloud with Apple's on-device voice (on by default since 0.0.1).
+    var speakReplies = true
     /// Panel hotkey, e.g. "ctrl+space", "alt+space".
     var hotkey = "alt+space"
     /// Standing preferences written by the user ("save downloads to ~/Desktop").
@@ -48,12 +49,17 @@ final class Settings: Codable {
     /// Off: needs the wake phrase, then stays awake for a few minutes.
     var alwaysAwake = true
     var welcomeSeen = false
+    /// The on/off shortcut (default: hold Space, press \).
+    var toggleHotkey: ToggleHotkey = .default
+    /// The shortcut step was shown (it's offered once to people who onboarded before it existed).
+    var shortcutStepSeen = false
 
     private let lock = NSLock()
 
     enum CodingKeys: String, CodingKey {
-        case tier, autoEscalate, wakePhrase, voiceEnabled, speakReplies, hotkey, customInstructions, memories
-        case avatarSnap, avatarX, avatarY, onboarded, welcomeSeen, alwaysAwake
+        case tier, autoEscalate, wakePhrase, voiceEnabled, hotkey, customInstructions, memories
+        case speakReplies = "speakAloud"   // new key: the old one was always stored as false
+        case avatarSnap, avatarX, avatarY, onboarded, welcomeSeen, alwaysAwake, toggleHotkey, shortcutStepSeen
     }
 
     init() {}
@@ -64,7 +70,7 @@ final class Settings: Codable {
         autoEscalate = (try? c.decode(Bool.self, forKey: .autoEscalate)) ?? true
         wakePhrase = (try? c.decode(String.self, forKey: .wakePhrase)) ?? "hey spacelaunch"
         voiceEnabled = (try? c.decode(Bool.self, forKey: .voiceEnabled)) ?? true
-        speakReplies = false   // replies are never spoken
+        speakReplies = (try? c.decode(Bool.self, forKey: .speakReplies)) ?? true
         hotkey = (try? c.decode(String.self, forKey: .hotkey)) ?? "alt+space"
         customInstructions = (try? c.decode(String.self, forKey: .customInstructions)) ?? ""
         memories = (try? c.decode([String].self, forKey: .memories)) ?? []
@@ -76,6 +82,8 @@ final class Settings: Codable {
         onboarded = (try? c.decode(Bool.self, forKey: .onboarded)) ?? false
         welcomeSeen = (try? c.decode(Bool.self, forKey: .welcomeSeen)) ?? false
         alwaysAwake = (try? c.decode(Bool.self, forKey: .alwaysAwake)) ?? true
+        toggleHotkey = (try? c.decode(ToggleHotkey.self, forKey: .toggleHotkey)) ?? .default
+        shortcutStepSeen = (try? c.decode(Bool.self, forKey: .shortcutStepSeen)) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -94,6 +102,8 @@ final class Settings: Codable {
         try c.encode(onboarded, forKey: .onboarded)
         try c.encode(welcomeSeen, forKey: .welcomeSeen)
         try c.encode(alwaysAwake, forKey: .alwaysAwake)
+        try c.encode(toggleHotkey, forKey: .toggleHotkey)
+        try c.encode(shortcutStepSeen, forKey: .shortcutStepSeen)
     }
 
     static func load() -> Settings {

@@ -562,17 +562,27 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
 
     private func sleep(ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
 
-    /// Fly the ghost cursor (A9): fire-and-forget unless the speed is Deliberate.
+    /// Before a pointer action: glide the REAL cursor to `p`, so there is only one cursor on
+    /// screen (no ghost). Stops early if a guard trips; the caller re-checks the guards.
     private func ghost(_ p: CGPoint) async {
-        if Self.actionSpeed.awaitGhost {
-            await Overlay.shared.animateGhost(to: p)
-        } else {
-            DispatchQueue.main.async { MainActor.assumeIsolated { Overlay.shared.flyGhost(to: p) } }
-        }
+        try? await glide(to: p)
     }
 
-    private func ghostNoWait(_ p: CGPoint, duration: Double? = nil) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { Overlay.shared.flyGhost(to: p, duration: duration) } }
+    /// Glides the real cursor to `p` along an eased path, about as long as the old ghost flight
+    /// (longer for long trips). Tagged events, so the takeover guard ignores them.
+    func glide(to p: CGPoint) async throws {
+        await MainActor.run { Overlay.shared.hideGhost() }
+        let from = Self.currentCursor()
+        let dist = Double(hypot(p.x - from.x, p.y - from.y))
+        guard dist > 2 else { return }
+        let base = Self.actionSpeed.ghostSeconds
+        let duration = min(base * 1.8, max(base * 0.6, base * dist / 600))
+        let frames = max(6, Int(duration * Self.gestureHz))
+        try await EventPacer.run(count: frames, hz: Self.gestureHz) { [self] i in
+            if i % 12 == 0 { try Guards.shared.checkBeforeInput() }
+            let t = CGFloat(Self.easeInOut(Double(i + 1) / Double(frames)))
+            try moveCursor(to: CGPoint(x: from.x + (p.x - from.x) * t, y: from.y + (p.y - from.y) * t))
+        }
     }
 
     private var leftButtonDown: Bool {
@@ -645,6 +655,7 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
         let explicit = try optionalTarget(input)
         try Guards.shared.checkBeforeInput()
         let target = explicit ?? Self.currentCursor()
+        AvatarGuide.visit(target)
         await ghost(target)
         try Guards.shared.checkBeforeInput()
         let probe = Settle.begin(driver: self)
@@ -691,6 +702,7 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
         let start = try requiredTarget(input, key: "start_coordinate")
         let end = try requiredTarget(input, key: "coordinate")
         try Guards.shared.checkBeforeInput()
+        AvatarGuide.visit(start)
         await ghost(start)
         try Guards.shared.checkBeforeInput()
         let probe = Settle.begin(driver: self)
@@ -708,7 +720,6 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
         // Smooth, human-like: eased motion at 120 Hz over 0.3-1 s depending on distance.
         let dist = hypot(end.x - start.x, end.y - start.y)
         let duration = min(1.0, max(0.3, 0.25 + Double(dist) / 1600))
-        ghostNoWait(end, duration: duration)
         let frames = max(12, Int(duration * Self.gestureHz))
         do {
             try await EventPacer.run(count: frames, hz: Self.gestureHz) { [self] i in
@@ -745,6 +756,7 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
     func drawStroke(_ points: [CGPoint], duration: Double) async throws -> (events: Int, ms: Int) {
         guard let first = points.first, points.count >= 2 else { throw ToolError("A path needs at least 2 points.") }
         try Guards.shared.checkBeforeInput()
+        AvatarGuide.visit(first)
         await ghost(first)
         try Guards.shared.checkBeforeInput()
         let t0 = Mono.now
@@ -760,10 +772,7 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
         var last = first
         do {
             try await EventPacer.run(count: samples.count, hz: Self.gestureHz) { [self] i in
-                if i % 12 == 0 {
-                    try Guards.shared.checkBeforeInput()
-                    ghostNoWait(samples[i], duration: 0.1)
-                }
+                if i % 12 == 0 { try Guards.shared.checkBeforeInput() }
                 let e = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: samples[i], mouseButton: .left)
                 e?.setIntegerValueField(.mouseEventClickState, value: 1)
                 try post(e)
@@ -795,7 +804,6 @@ final class ComputerDriver: ToolProvider, @unchecked Sendable {
     private func mouseButton(down: Bool) async throws -> ToolOutput {
         try Guards.shared.checkBeforeInput()
         let p = Self.currentCursor()
-        ghostNoWait(p)
         try Guards.shared.checkBeforeInput()
         let probe = Settle.begin(driver: self, snapshot: false)
         let e = CGEvent(mouseEventSource: source, mouseType: down ? .leftMouseDown : .leftMouseUp,

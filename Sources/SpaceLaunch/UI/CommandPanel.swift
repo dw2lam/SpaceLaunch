@@ -35,6 +35,10 @@ final class PanelModel: ObservableObject {
     @Published var actionPulse = 0
     @Published var donePulse = 0
     @Published var failPulse = 0
+    /// Switched on/off: the avatar jumps and a short note shows under it for a moment.
+    @Published var powerPulse = 0
+    @Published var powerOn = true
+    @Published var powerNote: String?
 
     var onSubmit: (String) -> Void = { _ in }
     var onStop: () -> Void = {}
@@ -56,6 +60,7 @@ final class PanelModel: ObservableObject {
 
     /// The text that "shoots out" of the avatar.
     var bubbleText: String {
+        if let powerNote { return powerNote }
         if off { return "" }
         if !partial.isEmpty { return "“\(partial)”" }
         if running || paused { return status }
@@ -63,7 +68,7 @@ final class PanelModel: ObservableObject {
     }
 
     var hasCaptions: Bool {
-        !off && (!bubbleText.isEmpty || inputOpen || !missingPermissions.isEmpty)
+        powerNote != nil || (!off && (!bubbleText.isEmpty || inputOpen || !missingPermissions.isEmpty))
     }
 }
 
@@ -85,8 +90,14 @@ final class CommandPanel {
     private var measureHost: NSHostingView<CaptionContent>!
     private var cancellables: Set<AnyCancellable> = []
 
-    /// Orb center in Cocoa global coordinates (bottom-left origin).
+    /// Orb center in Cocoa global coordinates (bottom-left origin): its home, where the user put it.
     private var anchor: CGPoint = .zero
+    /// While guiding: where the avatar is visiting, next to the thing being pressed. nil = at home.
+    private var visitAnchor: CGPoint?
+    /// While visiting: true when the avatar sits above its target (captions then go above it too).
+    private var visitAbove = true
+    /// Where the orb is drawn right now.
+    private var current: CGPoint { visitAnchor ?? anchor }
     private var dragStartMouse: CGPoint?
     private var dragStartAnchor: CGPoint = .zero
     private var replyHideWork: DispatchWorkItem?
@@ -207,7 +218,52 @@ final class CommandPanel {
         NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
     }
 
+    // MARK: guiding
+
+    /// Flies the avatar next to `q` (a global Quartz point, top-left origin) — above and to the
+    /// left, or flipped near screen edges — so the spot itself stays visible and clickable.
+    func visit(quartz q: CGPoint) {
+        guard isVisible, !model.dragging, !model.off else { return }
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let t = CGPoint(x: q.x, y: primaryTop - q.y)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(t) }) else { return }
+        let f = screen.visibleFrame
+        let half = Self.orbFrame / 2
+        var dx: CGFloat = -44, dy: CGFloat = 72
+        if t.x + dx - half < f.minX { dx = -dx }
+        if t.y + dy + half + 50 > f.maxY { dy = -dy }      // leave room for the captions above it
+        var c = CGPoint(x: t.x + dx, y: t.y + dy)
+        c.x = min(max(c.x, f.minX + half), f.maxX - half)
+        c.y = min(max(c.y, f.minY + half), f.maxY - half)
+        // Never sit on the spot itself (corner cases after clamping).
+        if NSRect(x: c.x - half, y: c.y - half, width: Self.orbFrame, height: Self.orbFrame).insetBy(dx: 6, dy: 6).contains(t) {
+            c.y = dy > 0 ? t.y + half + 12 : t.y - half - 12
+        }
+        guard visitAnchor.map({ hypot($0.x - c.x, $0.y - c.y) > 2 }) ?? true else { return }
+        let first = visitAnchor == nil
+        visitAnchor = c
+        visitAbove = c.y > t.y
+        orbPanel.ignoresMouseEvents = true      // a press near the avatar must reach the app
+        placeOrb(animated: true, duration: first ? 0.42 : 0.32)
+        layoutCaptions(animatedMove: true)
+    }
+
+    /// Flies the avatar back to where the user placed it.
+    func returnHome() {
+        guard visitAnchor != nil else { return }
+        visitAnchor = nil
+        orbPanel.ignoresMouseEvents = false
+        placeOrb(animated: true, duration: 0.5)
+        layoutCaptions(animatedMove: true)
+    }
+
+    var isVisiting: Bool { visitAnchor != nil }
+    /// Test hook: the orb window's frame (Cocoa global) and whether it lets clicks through.
+    var orbFrameForTest: (frame: NSRect, clickThrough: Bool) { (orbPanel.frame, orbPanel.ignoresMouseEvents) }
+
     private func restorePlacement() {
+        visitAnchor = nil
+        orbPanel.ignoresMouseEvents = false
         let s = Settings.shared
         if let snap = s.avatarSnap {
             let home = homeScreen()
@@ -226,6 +282,7 @@ final class CommandPanel {
     }
 
     private func dragChanged() {
+        guard visitAnchor == nil else { return }
         let mouse = NSEvent.mouseLocation
         if dragStartMouse == nil {
             dragStartMouse = mouse
@@ -264,14 +321,17 @@ final class CommandPanel {
     }
 
     private var orbFrameRect: NSRect {
-        NSRect(x: anchor.x - Self.orbFrame / 2, y: anchor.y - Self.orbFrame / 2, width: Self.orbFrame, height: Self.orbFrame)
+        NSRect(x: current.x - Self.orbFrame / 2, y: current.y - Self.orbFrame / 2, width: Self.orbFrame, height: Self.orbFrame)
     }
 
-    private func placeOrb(animated: Bool) {
+    private var flightDuration: Double = 0.28
+
+    private func placeOrb(animated: Bool, duration: Double = 0.28) {
         let frame = orbFrameRect
+        flightDuration = duration
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.28
+                ctx.duration = duration
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 1.2, 0.4, 1) // soft overshoot
                 orbPanel.animator().setFrame(frame, display: true)
             }
@@ -283,8 +343,8 @@ final class CommandPanel {
     /// Places the caption window under the orb (or above it near the bottom of a screen). Its edge
     /// next to the orb is pinned, so new text grows away from the orb.
     private func layoutCaptions(animatedMove: Bool = false) {
-        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main ?? NSScreen.screens[0]
-        let above = anchor.y - screen.visibleFrame.minY < 200
+        let screen = NSScreen.screens.first { $0.frame.contains(current) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let above = visitAnchor != nil ? visitAbove : anchor.y - screen.visibleFrame.minY < 200
         if model.captionsAbove != above { model.captionsAbove = above }
 
         guard model.hasCaptions else {
@@ -315,7 +375,7 @@ final class CommandPanel {
         let frame = captionFrame(height: h, above: above, screen: screen, width: w)
         if animatedMove {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.28
+                ctx.duration = flightDuration
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 1.2, 0.4, 1)
                 captionPanel.animator().setFrame(frame, display: true)
             }
@@ -335,7 +395,7 @@ final class CommandPanel {
 
     private func layoutCaptionsShrink() {
         guard model.hasCaptions else { return }
-        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen = NSScreen.screens.first { $0.frame.contains(current) } ?? NSScreen.main ?? NSScreen.screens[0]
         let frame = captionFrame(height: measuredCaptionHeight, above: model.captionsAbove,
                                  screen: screen, width: Self.captionWidth)
         if captionPanel.frame != frame { captionPanel.setFrame(frame, display: true) }
@@ -344,7 +404,7 @@ final class CommandPanel {
     private func captionFrame(height h: CGFloat, above: Bool, screen: NSScreen, width w: CGFloat) -> NSRect {
         let orb = orbFrameRect
         let gap: CGFloat = -14  // the orb frame's outer ring is faint blur, so tuck the text in
-        var f = NSRect(x: anchor.x - w / 2, y: 0, width: w, height: h)
+        var f = NSRect(x: current.x - w / 2, y: 0, width: w, height: h)
         f.origin.y = above ? orb.maxY + gap : orb.minY - gap - h
         let vf = screen.frame
         if f.minX < vf.minX + 4 { f.origin.x = vf.minX + 4 }
@@ -381,7 +441,8 @@ struct OrbView: View {
             listening: (model.conversing || !model.partial.isEmpty) && !model.running,
             paused: model.paused, off: model.off, dragging: model.dragging,
             snapPulse: model.snapPulse, actionPulse: model.actionPulse,
-            donePulse: model.donePulse, failPulse: model.failPulse)
+            donePulse: model.donePulse, failPulse: model.failPulse,
+            powerPulse: model.powerPulse, powerOn: model.powerOn)
             .frame(width: CommandPanel.orbFrame, height: CommandPanel.orbFrame)
             .contentShape(Circle().inset(by: CommandPanel.orbFrame * 0.18))
             .gesture(
@@ -390,7 +451,7 @@ struct OrbView: View {
                     .onEnded { _ in model.onDragEnded() }
             )
             .onTapGesture { model.onOrbTap() }
-            .help("SpaceLaunch: click to talk or type, drag to move. Space+\\ turns it on or off.")
+            .help("SpaceLaunch: click to talk or type, drag to move. \(Settings.shared.toggleHotkey.display) turns it on or off.")
     }
 }
 
@@ -477,14 +538,40 @@ private struct Bubble: View {
     let emphasized: Bool
 
     var body: some View {
-        Text(text)
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
-            .shadow(color: .black.opacity(0.3), radius: 8)
-            .multilineTextAlignment(.center)
-            .lineLimit(2)
-            .frame(maxWidth: 210)
-            .fixedSize(horizontal: false, vertical: true)
+        // A second line (after "\n") is subtext: smaller and quieter.
+        let parts = text.split(separator: "\n", maxSplits: 1).map(String.init)
+        VStack(spacing: 2) {
+            Text(parts.first ?? "")
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .lineLimit(2)
+            if parts.count > 1 {
+                Text(parts[1])
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .opacity(0.8)
+                    .lineLimit(1)
+            }
+        }
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+        .shadow(color: .black.opacity(0.3), radius: 8)
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 210)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Lets tools send the avatar to what they're about to press, and back home afterwards.
+/// Callable from any thread; the panel does the work on the main thread.
+enum AvatarGuide {
+    nonisolated(unsafe) static var visitHandler: ((CGPoint) -> Void)?
+    nonisolated(unsafe) static var homeHandler: (() -> Void)?
+
+    /// `p` is a global Quartz point (top-left origin), the same space the tools use.
+    static func visit(_ p: CGPoint) {
+        DispatchQueue.main.async { visitHandler?(p) }
+    }
+
+    static func home() {
+        DispatchQueue.main.async { homeHandler?() }
     }
 }
